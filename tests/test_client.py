@@ -131,6 +131,25 @@ class TestMinifluxClient(unittest.TestCase):
         self.assertEqual(error.get_error_reason(), "status_code=403")
         response.json.assert_not_called()
 
+    def test_error_response_with_invalid_json_body(self):
+        # A reverse proxy can answer with an HTML error page while keeping a JSON content type.
+        response = requests.Response()
+        response.status_code = 502
+        response.headers["Content-Type"] = "application/json"
+        response.raw = io.BytesIO(b"<html>Bad Gateway</html>")
+
+        session = requests.Session()
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+
+        with self.assertRaises(ServerError) as context:
+            client.get_version()
+
+        self.assertEqual(context.exception.status_code, 502)
+        self.assertEqual(str(context.exception), "status_code=502")
+
     def test_base_url_with_trailing_slash(self):
         session = requests.Session()
         expected_result = [{"url": "http://example.org/feed", "title": "Example", "type": "RSS"}]
@@ -148,7 +167,7 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/discover",
-            json=mock.ANY,
+            json={"url": "http://example.org/"},
             timeout=30.0,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
@@ -238,7 +257,7 @@ class TestMinifluxClient(unittest.TestCase):
 
         client = miniflux.Client("http://localhost", "username", "password", session=session)
 
-        with self.assertRaises(ClientError):
+        with self.assertRaises(ServerError):
             client.me()
 
     def test_discover(self):
@@ -258,17 +277,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/discover",
-            json=mock.ANY,
+            json={"url": "http://example.org/"},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("url"), "http://example.org/")
-        self.assertIsNone(payload.get("username"))
-        self.assertIsNone(payload.get("password"))
         self.assertEqual(result, expected_result)
 
     def test_discover_with_credentials(self):
@@ -293,18 +305,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/discover",
-            json=mock.ANY,
+            json={"url": "http://example.org/", "username": "foobar", "password": "secret", "user_agent": "Bot"},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("url"), "http://example.org/")
-        self.assertEqual(payload.get("username"), "foobar")
-        self.assertEqual(payload.get("password"), "secret")
-        self.assertEqual(payload.get("user_agent"), "Bot")
         self.assertEqual(result, expected_result)
 
     def test_discover_with_server_error(self):
@@ -320,7 +324,7 @@ class TestMinifluxClient(unittest.TestCase):
 
         client = miniflux.Client("http://localhost", "username", "password", session=session)
 
-        with self.assertRaises(ClientError):
+        with self.assertRaises(ServerError):
             client.discover("http://example.org/")
 
     def test_export(self):
@@ -352,12 +356,13 @@ class TestMinifluxClient(unittest.TestCase):
 
         response = mock.Mock()
         response.status_code = 201
+        response.json.return_value = {"message": "Feeds imported successfully"}
 
         session.request = mock.Mock()
         session.request.return_value = response
 
         client = miniflux.Client("http://localhost", "username", "password", session=session)
-        client.import_feeds(input_data)
+        result = client.import_feeds(input_data)
 
         session.request.assert_called_once_with(
             "POST",
@@ -366,6 +371,7 @@ class TestMinifluxClient(unittest.TestCase):
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
+        self.assertEqual(result, {"message": "Feeds imported successfully"})
 
     def test_import_failure(self):
         session = requests.Session()
@@ -380,7 +386,7 @@ class TestMinifluxClient(unittest.TestCase):
 
         client = miniflux.Client("http://localhost", "username", "password", session=session)
 
-        with self.assertRaises(ClientError):
+        with self.assertRaises(ServerError):
             client.import_feeds(input_data)
 
         session.request.assert_called_once_with(
@@ -485,20 +491,11 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds",
-            json=mock.ANY,
+            json={"feed_url": "http://example.org/feed", "category_id": 123},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("feed_url"), "http://example.org/feed")
-        self.assertEqual(payload.get("category_id"), 123)
-        self.assertIsNone(payload.get("username"))
-        self.assertIsNone(payload.get("password"))
-        self.assertIsNone(payload.get("crawler"))
-        self.assertEqual(result, expected_result["feed_id"])
+        self.assertEqual(result, 42)
 
     def test_create_feed_with_no_category(self):
         session = requests.Session()
@@ -517,20 +514,11 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds",
-            json=mock.ANY,
+            json={"feed_url": "http://example.org/feed", "category_id": None},
             timeout=30.0,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("feed_url"), "http://example.org/feed")
-        self.assertIsNone(payload.get("category_id"))
-        self.assertIsNone(payload.get("username"))
-        self.assertIsNone(payload.get("password"))
-        self.assertIsNone(payload.get("crawler"))
-        self.assertEqual(result, expected_result["feed_id"])
+        self.assertEqual(result, 42)
 
     def test_create_feed_with_credentials(self):
         session = requests.Session()
@@ -549,20 +537,16 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds",
-            json=mock.ANY,
+            json={
+                "feed_url": "http://example.org/feed",
+                "category_id": 123,
+                "username": "foobar",
+                "password": "secret",
+            },
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("feed_url"), "http://example.org/feed")
-        self.assertEqual(payload.get("category_id"), 123)
-        self.assertEqual(payload.get("username"), "foobar")
-        self.assertEqual(payload.get("password"), "secret")
-        self.assertIsNone(payload.get("crawler"))
-        self.assertEqual(result, expected_result["feed_id"])
+        self.assertEqual(result, 42)
 
     def test_create_feed_with_crawler_enabled(self):
         session = requests.Session()
@@ -581,20 +565,11 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds",
-            json=mock.ANY,
+            json={"feed_url": "http://example.org/feed", "category_id": 123, "crawler": True},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("feed_url"), "http://example.org/feed")
-        self.assertEqual(payload.get("category_id"), 123)
-        self.assertIsNone(payload.get("username"))
-        self.assertIsNone(payload.get("password"))
-        self.assertTrue(payload.get("crawler"))
-        self.assertEqual(result, expected_result["feed_id"])
+        self.assertEqual(result, 42)
 
     def test_create_feed_with_custom_user_agent_and_crawler_disabled(self):
         session = requests.Session()
@@ -613,21 +588,16 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds",
-            json=mock.ANY,
+            json={
+                "feed_url": "http://example.org/feed",
+                "category_id": 123,
+                "crawler": False,
+                "user_agent": "GoogleBot",
+            },
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("feed_url"), "http://example.org/feed")
-        self.assertEqual(payload.get("category_id"), 123)
-        self.assertIsNone(payload.get("username"))
-        self.assertIsNone(payload.get("password"))
-        self.assertFalse(payload.get("crawler"))
-        self.assertEqual(payload.get("user_agent"), "GoogleBot")
-        self.assertEqual(result, expected_result["feed_id"])
+        self.assertEqual(result, 42)
 
     def test_update_feed(self):
         session = requests.Session()
@@ -646,18 +616,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "PUT",
             "http://localhost/v1/feeds/123",
-            json=mock.ANY,
+            json={"crawler": True, "username": "test"},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertNotIn("feed_url", payload)
-        self.assertNotIn("category_id", payload)
-        self.assertEqual(payload.get("username"), "test")
-        self.assertTrue(payload.get("crawler"))
         self.assertEqual(result, expected_result)
 
     def test_refresh_all_feeds(self):
@@ -681,7 +643,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_refresh_feed(self):
         session = requests.Session()
@@ -704,7 +666,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_refresh_category(self):
         session = requests.Session()
@@ -727,7 +689,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_feed_entry(self):
         session = requests.Session()
@@ -750,7 +712,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_feed_entries(self):
         session = requests.Session()
@@ -774,7 +736,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_feed_entries_with_direction_param(self):
         session = requests.Session()
@@ -798,7 +760,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_import_entry(self):
         session = requests.Session()
@@ -823,18 +785,15 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds/123/entries/import",
-            json=mock.ANY,
+            json={
+                "url": "http://example.org/article.html",
+                "title": "Entry Title",
+                "starred": True,
+                "tags": ["tag1", "tag2"],
+            },
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("url"), "http://example.org/article.html")
-        self.assertEqual(payload.get("title"), "Entry Title")
-        self.assertTrue(payload.get("starred"))
-        self.assertEqual(payload.get("tags"), ["tag1", "tag2"])
         self.assertEqual(result, expected_result)
 
     def test_import_entry_with_published_at_timestamp(self):
@@ -859,15 +818,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds/123/entries/import",
-            json=mock.ANY,
+            json={"url": "http://example.org/article.html", "published_at": published_at},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("published_at"), published_at)
         self.assertEqual(result, expected_result)
 
     def test_import_entry_when_existing(self):
@@ -887,15 +841,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "POST",
             "http://localhost/v1/feeds/123/entries/import",
-            json=mock.ANY,
+            json={"url": "http://example.org/article.html"},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("url"), "http://example.org/article.html")
         self.assertEqual(result, expected_result)
 
     def test_import_entry_without_url(self):
@@ -983,7 +932,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_fetch_entry_content(self):
         session = requests.Session()
@@ -1007,7 +956,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_fetch_entry_content_with_update_content(self):
         session = requests.Session()
@@ -1050,12 +999,12 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "GET",
             "http://localhost/v1/entries",
-            params=mock.ANY,
+            params={"status": "unread", "limit": 10, "offset": 5},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_entries_with_before_param(self):
         param_value = int(time.time())
@@ -1080,7 +1029,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_entries_with_starred_param(self):
         session = requests.Session()
@@ -1104,7 +1053,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_entries_with_starred_param_at_false(self):
         session = requests.Session()
@@ -1128,7 +1077,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_entries_with_zero_offset(self):
         session = requests.Session()
@@ -1152,7 +1101,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_entry_ids(self):
         session = requests.Session()
@@ -1290,7 +1239,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_inexisting_user(self):
         session = requests.Session()
@@ -1328,7 +1277,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_update_user(self):
         session = requests.Session()
@@ -1347,18 +1296,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "PUT",
             "http://localhost/v1/users/123",
-            json=mock.ANY,
+            json={"theme": "black", "language": "fr_FR"},
             timeout=30,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertNotIn("username", payload)
-        self.assertNotIn("password", payload)
-        self.assertEqual(payload.get("theme"), "black")
-        self.assertEqual(payload.get("language"), "fr_FR")
         self.assertEqual(result, expected_result)
 
     def test_timeout(self):
@@ -1450,7 +1391,7 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.return_value = response
 
         client = miniflux.Client("http://localhost", api_key="secret", session=session)
-        with self.assertRaises(ClientError):
+        with self.assertRaises(ResourceNotFound):
             client.share_entry(123)
 
     def test_unshare_entry(self):
@@ -1483,7 +1424,7 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.return_value = response
 
         client = miniflux.Client("http://localhost", api_key="secret", session=session)
-        with self.assertRaises(ClientError):
+        with self.assertRaises(ResourceNotFound):
             client.unshare_entry(123)
 
     def test_save_entry(self):
@@ -1527,7 +1468,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_category_entries(self):
         session = requests.Session()
@@ -1551,7 +1492,7 @@ class TestMinifluxClient(unittest.TestCase):
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
 
-        assert result == expected_result
+        self.assertEqual(result, expected_result)
 
     def test_get_categories(self):
         session = requests.Session()
@@ -1710,15 +1651,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "PUT",
             "http://localhost/v1/entries/123",
-            json=mock.ANY,
+            json={"title": "New title"},
             timeout=30.0,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("title"), "New title")
         self.assertEqual(result, expected_result)
 
     def test_update_entry_content(self):
@@ -1738,15 +1674,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "PUT",
             "http://localhost/v1/entries/123",
-            json=mock.ANY,
+            json={"content": "New content"},
             timeout=30.0,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("content"), "New content")
         self.assertEqual(result, expected_result)
 
     def test_update_entries_status(self):
@@ -1764,17 +1695,10 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "PUT",
             "http://localhost/v1/entries",
-            json=mock.ANY,
+            json={"entry_ids": [123, 456], "status": "read"},
             timeout=30.0,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
-
-        _, kwargs = session.request.call_args
-        payload = kwargs.get("json")
-
-        self.assertEqual(payload.get("entry_ids"), [123, 456])
-        self.assertEqual(payload.get("status"), "read")
-        self.assertNotIn("starred", payload)
         self.assertTrue(result)
 
     def test_update_entries_starred(self):
@@ -1868,7 +1792,7 @@ class TestMinifluxClient(unittest.TestCase):
         session.request.assert_called_once_with(
             "PUT",
             "http://localhost/v1/enclosures/123",
-            json=mock.ANY,
+            json={"media_progression": 42},
             timeout=30.0,
             **BASIC_AUTH_REQUEST_OPTIONS,
         )
@@ -2057,6 +1981,314 @@ class TestMinifluxClient(unittest.TestCase):
 
         session.close.assert_called()
 
+    def test_context_manager_returns_client_and_closes_session(self):
+        session = mock.Mock()
+
+        with miniflux.Client("http://localhost", api_key="secret", session=session) as client:
+            self.assertIsInstance(client, miniflux.Client)
+            session.close.assert_not_called()
+
+        session.close.assert_called_once()
+
+    def test_invalid_base_url_is_rejected(self):
+        for base_url in ("localhost", "ftp://localhost", "//localhost", ""):
+            with self.subTest(base_url=base_url), self.assertRaises(ValueError):
+                miniflux.Client(base_url, api_key="secret")
+
+    def test_missing_credentials_are_rejected(self):
+        for credentials in (
+            {},
+            {"username": "username"},
+            {"password": "password"},
+            {"username": "username", "password": ""},
+            {"api_key": ""},
+        ):
+            with self.subTest(credentials=credentials), self.assertRaises(ValueError):
+                miniflux.Client("http://localhost", **credentials)
+
+    def test_api_key_takes_precedence_over_basic_auth(self):
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.json.return_value = {"id": 123, "username": "foobar"}
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", "username", "password", api_key="secret", session=session)
+        client.me()
+
+        session.request.assert_called_once_with(
+            "GET",
+            "http://localhost/v1/me",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+
+    def test_unmapped_error_status_raises_client_error(self):
+        for status_code in (405, 409, 422, 429):
+            with self.subTest(status_code=status_code):
+                session = requests.Session()
+
+                response = mock.Mock()
+                response.status_code = status_code
+                response.headers = {}
+
+                session.request = mock.Mock()
+                session.request.return_value = response
+
+                client = miniflux.Client("http://localhost", api_key="secret", session=session)
+
+                with self.assertRaises(ClientError) as context:
+                    client.get_version()
+
+                self.assertIs(type(context.exception), ClientError)
+                self.assertEqual(context.exception.status_code, status_code)
+
+    def test_any_5xx_status_raises_server_error(self):
+        for status_code in (502, 503, 504):
+            with self.subTest(status_code=status_code):
+                session = requests.Session()
+
+                response = mock.Mock()
+                response.status_code = status_code
+                response.headers = {}
+
+                session.request = mock.Mock()
+                session.request.return_value = response
+
+                client = miniflux.Client("http://localhost", api_key="secret", session=session)
+
+                with self.assertRaises(ServerError) as context:
+                    client.get_version()
+
+                self.assertEqual(context.exception.status_code, status_code)
+
+    def test_delete_with_unexpected_success_status_raises(self):
+        # Deletions answer 204: a 200 means the request did not reach Miniflux, for example a login page.
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.headers = {"Content-Type": "text/html"}
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+
+        with self.assertRaises(ClientError) as context:
+            client.delete_feed(123)
+
+        self.assertEqual(context.exception.status_code, 200)
+
+    def test_share_entry_without_share_code(self):
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.headers = {"Content-Type": "application/json"}
+        response.json.return_value = {}
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+
+        with self.assertRaises(ClientError) as context:
+            client.share_entry(123)
+
+        self.assertEqual(context.exception.status_code, 200)
+
+    def test_get_feeds(self):
+        session = requests.Session()
+        expected_result = [{"id": 123, "title": "Example"}]
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.json.return_value = expected_result
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.get_feeds()
+
+        session.request.assert_called_once_with(
+            "GET",
+            "http://localhost/v1/feeds",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertEqual(result, expected_result)
+
+    def test_get_category_feeds(self):
+        session = requests.Session()
+        expected_result = [{"id": 123, "title": "Example", "category": {"id": 7}}]
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.json.return_value = expected_result
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.get_category_feeds(7)
+
+        session.request.assert_called_once_with(
+            "GET",
+            "http://localhost/v1/categories/7/feeds",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertEqual(result, expected_result)
+
+    def test_delete_feed(self):
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 204
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.delete_feed(123)
+
+        session.request.assert_called_once_with(
+            "DELETE",
+            "http://localhost/v1/feeds/123",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertIsNone(result)
+
+    def test_delete_category(self):
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 204
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.delete_category(7)
+
+        session.request.assert_called_once_with(
+            "DELETE",
+            "http://localhost/v1/categories/7",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertIsNone(result)
+
+    def test_get_users(self):
+        session = requests.Session()
+        expected_result = [{"id": 1, "username": "admin", "is_admin": True}]
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.json.return_value = expected_result
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.get_users()
+
+        session.request.assert_called_once_with(
+            "GET",
+            "http://localhost/v1/users",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertEqual(result, expected_result)
+
+    def test_create_user(self):
+        for kwargs, is_admin in (({}, False), ({"is_admin": True}, True)):
+            with self.subTest(is_admin=is_admin):
+                session = requests.Session()
+                expected_result = {"id": 2, "username": "foobar", "is_admin": is_admin}
+
+                response = mock.Mock()
+                response.status_code = 201
+                response.json.return_value = expected_result
+
+                session.request = mock.Mock()
+                session.request.return_value = response
+
+                client = miniflux.Client("http://localhost", api_key="secret", session=session)
+                result = client.create_user("foobar", "secret-password", **kwargs)
+
+                session.request.assert_called_once_with(
+                    "POST",
+                    "http://localhost/v1/users",
+                    json={"username": "foobar", "password": "secret-password", "is_admin": is_admin},
+                    timeout=30.0,
+                    **API_KEY_REQUEST_OPTIONS,
+                )
+                self.assertEqual(result, expected_result)
+
+    def test_get_feed_counters(self):
+        session = requests.Session()
+        expected_result = {"reads": {"123": 4}, "unreads": {"123": 2}}
+
+        response = mock.Mock()
+        response.status_code = 200
+        response.json.return_value = expected_result
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.get_feed_counters()
+
+        session.request.assert_called_once_with(
+            "GET",
+            "http://localhost/v1/feeds/counters",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertEqual(result, expected_result)
+
+    def test_toggle_bookmark(self):
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 204
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+        result = client.toggle_bookmark(123)
+
+        session.request.assert_called_once_with(
+            "PUT",
+            "http://localhost/v1/entries/123/bookmark",
+            timeout=30.0,
+            **API_KEY_REQUEST_OPTIONS,
+        )
+        self.assertTrue(result)
+
+    def test_toggle_bookmark_not_found(self):
+        session = requests.Session()
+
+        response = mock.Mock()
+        response.status_code = 404
+        response.headers = {}
+
+        session.request = mock.Mock()
+        session.request.return_value = response
+
+        client = miniflux.Client("http://localhost", api_key="secret", session=session)
+
+        with self.assertRaises(ResourceNotFound):
+            client.toggle_bookmark(123)
+
 
 class RecordingAdapter(BaseAdapter):
     """
@@ -2104,7 +2336,7 @@ class TestRequestSafety(unittest.TestCase):
         adapter = RecordingAdapter(self._redirect_to_attacker)
         client = miniflux.Client(self.BASE_URL, api_key="secret", session=self._session(adapter))
 
-        with self.assertRaises(ClientError):
+        with self.assertRaises(miniflux.UnexpectedRedirect):
             client.me()
 
         self.assertEqual([r.url for r in adapter.requests], ["http://miniflux.example.org/v1/me"])

@@ -51,7 +51,11 @@ class ClientError(Exception):
         default_reason = f"status_code={self.status_code}"
         content_type = self._response.headers.get("Content-Type", "")
         if content_type.startswith("application/json"):
-            result = self._response.json()
+            try:
+                result = self._response.json()
+            except ValueError:
+                # Proxies may send an HTML or empty body with a JSON content type.
+                return default_reason
             if isinstance(result, dict):
                 return result.get("error_message", default_reason)
         return default_reason

@@ -21,6 +21,7 @@
 # THE SOFTWARE.
 
 from typing import NoReturn
+from urllib.parse import quote
 
 import requests
 
@@ -86,6 +87,27 @@ class ServerError(ClientError):
     """
 
 
+class UnexpectedRedirect(ClientError):
+    """
+    Exception raised when the server answers with a redirect.
+
+    Redirects are never followed, so that credentials and request bodies are only sent to `base_url`.
+    """
+
+    def get_error_reason(self) -> str:
+        location = self._response.headers.get("Location", "")
+        return f"unexpected redirect to {location} (status_code={self.status_code}), check base_url"
+
+
+def _quote_path_param(value: str | int) -> str:
+    # Encode the value as a single path segment, so that "../api-keys", "x?y=z" or "x#y" cannot change the endpoint.
+    # Dot segments would still be resolved by URL normalization, so they are rejected.
+    segment = str(value)
+    if segment in ("", ".", ".."):
+        raise ValueError(f"Invalid path parameter: {segment!r}")
+    return quote(segment, safe="")
+
+
 class Client:
     """
     Miniflux API client.
@@ -133,11 +155,14 @@ class Client:
         self._timeout = timeout
         self._session = session or requests.Session()
 
-        self._session.headers.update({"User-Agent": user_agent})
+        # Credentials are attached to each request rather than to the session, so that they never leak into
+        # other requests made with a session supplied by the caller.
+        self._headers = {"User-Agent": user_agent}
+        self._auth = None
         if api_key:
-            self._session.headers.update({"X-Auth-Token": api_key})
-        elif username and password:
-            self._session.auth = (username, password)
+            self._headers["X-Auth-Token"] = api_key
+        else:
+            self._auth = (username, password)
 
     def __enter__(self):
         return self
@@ -145,8 +170,25 @@ class Client:
     def __exit__(self, *args):
         self.close()
 
-    def _get_endpoint(self, path: str) -> str:
+    def _get_endpoint(self, path: str, *path_params: str | int) -> str:
+        path = path.format(*(_quote_path_param(param) for param in path_params))
         return f"{self._base_url}/v{self.API_VERSION}{path}"
+
+    def _request(self, method: str, path: str, *path_params: str | int, **kwargs) -> requests.Response:
+        response = self._session.request(
+            method,
+            self._get_endpoint(path, *path_params),
+            headers=self._headers,
+            auth=self._auth,
+            timeout=self._timeout,
+            # A redirect would carry the X-Auth-Token header, which requests does not strip, and the request body
+            # to wherever the server points.
+            allow_redirects=False,
+            **kwargs,
+        )
+        if 300 <= response.status_code < 400:
+            raise UnexpectedRedirect(response)
+        return response
 
     def _get_params(self, **kwargs) -> dict | None:
         # requests encodes True as "True", but some endpoints only accept "true" or "false".
@@ -176,8 +218,7 @@ class Client:
         Returns:
             bool: True if the operation was successfully scheduled.
         """
-        endpoint = self._get_endpoint("/flush-history")
-        response = self._session.delete(endpoint, timeout=self._timeout)
+        response = self._request("DELETE", "/flush-history")
         if response.status_code == 202:
             return True
         self._handle_error_response(response)
@@ -191,8 +232,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/version")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/version")
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -206,8 +246,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/me")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/me")
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -232,8 +271,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/export")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/export")
         if response.status_code == 200:
             return response.text
         self._handle_error_response(response)
@@ -249,12 +287,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/import")
-        response = self._session.post(
-            endpoint,
-            data=opml,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/import", data=opml)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -270,15 +303,10 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/discover")
         data = {"url": website_url}
         data.update(kwargs)
 
-        response = self._session.post(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/discover", json=data)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -294,8 +322,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}/feeds")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/categories/{}/feeds", category_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -309,8 +336,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/feeds")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/feeds")
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -326,8 +352,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/feeds/{}", feed_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -343,8 +368,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}/icon")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/feeds/{}/icon", feed_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -360,8 +384,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/icons/{icon_id}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/icons/{}", icon_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -391,15 +414,10 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/feeds")
         data = {"feed_url": feed_url, "category_id": category_id}
         data.update(kwargs)
 
-        response = self._session.post(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/feeds", json=data)
         if response.status_code == 201:
             return response.json()["feed_id"]
         self._handle_error_response(response)
@@ -415,13 +433,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}")
         data = self._get_modification_params(**kwargs)
-        response = self._session.put(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("PUT", "/feeds/{}", feed_id, json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -435,8 +448,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/feeds/refresh")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/feeds/refresh")
         if response.status_code >= 400:
             self._handle_error_response(response)
         return True
@@ -452,8 +464,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}/refresh")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/feeds/{}/refresh", feed_id)
         if response.status_code >= 400:
             self._handle_error_response(response)
         return True
@@ -469,8 +480,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}/refresh")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/categories/{}/refresh", category_id)
         if response.status_code >= 400:
             self._handle_error_response(response)
         return True
@@ -484,8 +494,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}")
-        response = self._session.delete(endpoint, timeout=self._timeout)
+        response = self._request("DELETE", "/feeds/{}", feed_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
@@ -501,8 +510,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}/entries/{entry_id}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/feeds/{}/entries/{}", feed_id, entry_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -518,13 +526,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}/entries")
         params = self._get_params(**kwargs)
-        response = self._session.get(
-            endpoint,
-            params=params,
-            timeout=self._timeout,
-        )
+        response = self._request("GET", "/feeds/{}/entries", feed_id, params=params)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -567,7 +570,6 @@ class Client:
         if not url:
             raise ValueError("url is required")
 
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}/entries/import")
         data = self._get_modification_params(
             url=url,
             title=title,
@@ -581,11 +583,7 @@ class Client:
             comments_url=comments_url,
         )
 
-        response = self._session.post(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/feeds/{}/entries/import", feed_id, json=data)
         if response.status_code in (200, 201):
             return response.json()
         self._handle_error_response(response)
@@ -599,8 +597,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/feeds/{feed_id}/mark-all-as-read")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/feeds/{}/mark-all-as-read", feed_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
@@ -615,8 +612,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/entries/{}", entry_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -630,13 +626,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/entries")
         params = self._get_params(**kwargs)
-        response = self._session.get(
-            endpoint,
-            params=params,
-            timeout=self._timeout,
-        )
+        response = self._request("GET", "/entries", params=params)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -674,13 +665,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/entries/ids")
         params = self._get_params(**kwargs)
-        response = self._session.get(
-            endpoint,
-            params=params,
-            timeout=self._timeout,
-        )
+        response = self._request("GET", "/entries/ids", params=params)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -698,13 +684,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}")
         data = self._get_modification_params(title=title, content=content)
-        response = self._session.put(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("PUT", "/entries/{}", entry_id, json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -726,13 +707,8 @@ class Client:
         if status is None and starred is None:
             raise ValueError("Either status or starred must be provided")
 
-        endpoint = self._get_endpoint("/entries")
         data = self._get_modification_params(entry_ids=entry_ids, status=status, starred=starred)
-        response = self._session.put(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("PUT", "/entries", json=data)
         if response.status_code >= 400:
             self._handle_error_response(response)
         return True
@@ -749,9 +725,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}/fetch-content")
         params = self._get_params(update_content=update_content or None)
-        response = self._session.get(endpoint, params=params, timeout=self._timeout)
+        response = self._request("GET", "/entries/{}/fetch-content", entry_id, params=params)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -767,8 +742,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}/bookmark")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/entries/{}/bookmark", entry_id)
         if response.status_code >= 400:
             self._handle_error_response(response)
         return True
@@ -784,8 +758,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}/share")
-        response = self._session.post(endpoint, timeout=self._timeout)
+        response = self._request("POST", "/entries/{}/share", entry_id)
         if response.status_code >= 400:
             self._handle_error_response(response)
         try:
@@ -804,8 +777,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}/share")
-        response = self._session.delete(endpoint, timeout=self._timeout)
+        response = self._request("DELETE", "/entries/{}/share", entry_id)
         if response.status_code >= 400:
             self._handle_error_response(response)
         return True
@@ -821,8 +793,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/entries/{entry_id}/save")
-        response = self._session.post(endpoint, timeout=self._timeout)
+        response = self._request("POST", "/entries/{}/save", entry_id)
         if response.status_code != 202:
             self._handle_error_response(response)
         return True
@@ -838,8 +809,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/enclosures/{enclosure_id}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/enclosures/{}", enclosure_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -856,13 +826,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/enclosures/{enclosure_id}")
         data = self._get_modification_params(media_progression=media_progression)
-        response = self._session.put(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("PUT", "/enclosures/{}", enclosure_id, json=data)
         if response.status_code != 204:
             self._handle_error_response(response)
         return True
@@ -879,9 +844,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/categories")
         params = self._get_params(counts=counts or None)
-        response = self._session.get(endpoint, params=params, timeout=self._timeout)
+        response = self._request("GET", "/categories", params=params)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -898,8 +862,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}/entries/{entry_id}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/categories/{}/entries/{}", category_id, entry_id)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -915,13 +878,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}/entries")
         params = self._get_params(**kwargs)
-        response = self._session.get(
-            endpoint,
-            params=params,
-            timeout=self._timeout,
-        )
+        response = self._request("GET", "/categories/{}/entries", category_id, params=params)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -939,13 +897,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/categories")
         data = self._get_modification_params(title=title, hide_globally=hide_globally)
-        response = self._session.post(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/categories", json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -964,13 +917,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}")
         data = self._get_modification_params(id=category_id, title=title, hide_globally=hide_globally)
-        response = self._session.put(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("PUT", "/categories/{}", category_id, json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -984,8 +932,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}")
-        response = self._session.delete(endpoint, timeout=self._timeout)
+        response = self._request("DELETE", "/categories/{}", category_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
@@ -998,8 +945,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/categories/{category_id}/mark-all-as-read")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/categories/{}/mark-all-as-read", category_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
@@ -1012,8 +958,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/users")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/users")
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -1045,8 +990,7 @@ class Client:
         return self._get_user(username)
 
     def _get_user(self, user_id_or_username: str | int) -> dict:
-        endpoint = self._get_endpoint(f"/users/{user_id_or_username}")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/users/{}", user_id_or_username)
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -1064,13 +1008,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/users")
         data = {"username": username, "password": password, "is_admin": is_admin}
-        response = self._session.post(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/users", json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -1086,13 +1025,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/users/{user_id}")
         data = self._get_modification_params(**kwargs)
-        response = self._session.put(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("PUT", "/users/{}", user_id, json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -1106,8 +1040,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/users/{user_id}")
-        response = self._session.delete(endpoint, timeout=self._timeout)
+        response = self._request("DELETE", "/users/{}", user_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
@@ -1120,8 +1053,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/users/{user_id}/mark-all-as-read")
-        response = self._session.put(endpoint, timeout=self._timeout)
+        response = self._request("PUT", "/users/{}/mark-all-as-read", user_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
@@ -1134,8 +1066,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/feeds/counters")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/feeds/counters")
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -1149,8 +1080,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/integrations/status")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/integrations/status")
         if response.status_code == 200:
             return response.json()["has_integrations"]
         self._handle_error_response(response)
@@ -1164,8 +1094,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/api-keys")
-        response = self._session.get(endpoint, timeout=self._timeout)
+        response = self._request("GET", "/api-keys")
         if response.status_code == 200:
             return response.json()
         self._handle_error_response(response)
@@ -1181,13 +1110,8 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint("/api-keys")
         data = {"description": description}
-        response = self._session.post(
-            endpoint,
-            json=data,
-            timeout=self._timeout,
-        )
+        response = self._request("POST", "/api-keys", json=data)
         if response.status_code == 201:
             return response.json()
         self._handle_error_response(response)
@@ -1201,8 +1125,7 @@ class Client:
         Raises:
             ClientError: If the request fails.
         """
-        endpoint = self._get_endpoint(f"/api-keys/{api_key_id}")
-        response = self._session.delete(endpoint, timeout=self._timeout)
+        response = self._request("DELETE", "/api-keys/{}", api_key_id)
         if response.status_code != 204:
             self._handle_error_response(response)
 
